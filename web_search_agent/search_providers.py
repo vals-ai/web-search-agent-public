@@ -2,11 +2,15 @@ import asyncio
 import logging
 import os
 from abc import abstractmethod
-from typing import Any, override
+from typing import Any, Literal, override
 
+from aiohttp import ClientError, ClientSession, ClientTimeout
 from model_library.agent import Tool, ToolOutput
 
 SEARCH_TIMEOUT_SECONDS = 60
+_SERPAPI_URL = "https://serpapi.com/search.json"
+
+type SerpApiEngine = Literal["search_index", "google_light", "google"]
 
 
 def format_result(title: str | None, url: str, content: str) -> str:
@@ -50,3 +54,42 @@ class ProviderWebSearch(Tool):
             message = f"{self._provider} search failed ({type(error).__name__})."
             logger.warning(message)
             return ToolOutput(output=message, error=message)
+
+
+class SerpApiWebSearch(ProviderWebSearch):
+    def __init__(self, engine: SerpApiEngine = "search_index", num_results: int = 10) -> None:
+        super().__init__("serpapi")
+        self._engine = engine
+        self._num_results = min(20, max(1, num_results))
+
+    @override
+    async def search(self, query: str) -> str:
+        params = {"engine": self._engine, "q": query, "num": self._num_results, "api_key": self._api_key}
+        data = None
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=SEARCH_TIMEOUT_SECONDS)) as client:
+                async with client.get(_SERPAPI_URL, params=params, allow_redirects=False) as response:
+                    if response.status != 200:
+                        raise RuntimeError(f"SerpApi returned HTTP {response.status}")
+                    data = await response.json()
+        except (ClientError, TimeoutError, ValueError):
+            # Client errors can retain the request URL or body, so don't chain them.
+            pass
+        if not isinstance(data, dict):
+            raise RuntimeError("Could not read the SerpApi search response")
+
+        error = data.get("error")
+        if error:
+            status = (data.get("search_metadata") or {}).get("status")
+            state = (data.get("search_information") or {}).get("organic_results_state") or ""
+            if status != "Success" or not ("empty" in state.lower() or "hasn't returned any results" in error.lower()):
+                raise RuntimeError("SerpApi reported a search error")
+
+        results = []
+        for result in data.get("organic_results") or ():
+            link = result.get("link")
+            if isinstance(link, str) and link.strip():
+                results.append(format_result(result.get("title"), link, result.get("snippet") or ""))
+                if len(results) == self._num_results:
+                    break
+        return "\n\n".join(results) or "No search results found."
