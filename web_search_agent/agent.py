@@ -18,9 +18,11 @@ from model_library.registry_utils import get_registry_model
 from pydantic import BaseModel
 
 from .prompt import FINANCE_SYSTEM_PROMPT, LEGAL_SYSTEM_PROMPT, QUESTION_PROMPT
+from .search_providers import SerpApiEngine, SerpApiWebSearch
 from .tools import Calculator, SubmitFinalResult, TavilySearchDepth, TavilyWebSearch
 
 type Domain = Literal["finance", "legal"]
+type SearchProvider = Literal["tavily", "serpapi"]
 
 DEFAULT_MAX_TIME_SECONDS = 7200
 
@@ -34,7 +36,9 @@ class Parameters(BaseModel):
     model_name: str
     llm_config: LLMConfig = LLMConfig()
     max_time_seconds: int = DEFAULT_MAX_TIME_SECONDS
+    search_provider: SearchProvider = "tavily"
     tavily_search_depth: TavilySearchDepth = "advanced"
+    serpapi_engine: SerpApiEngine = "search_index"
 
 
 def build_input(question: str, domain: Domain) -> list[InputItem]:
@@ -45,6 +49,8 @@ def build_input(question: str, domain: Domain) -> list[InputItem]:
 
 
 def build_search_tool(parameters: Parameters) -> Tool:
+    if parameters.search_provider == "serpapi":
+        return SerpApiWebSearch(engine=parameters.serpapi_engine)
     return TavilyWebSearch(search_depth=parameters.tavily_search_depth)
 
 

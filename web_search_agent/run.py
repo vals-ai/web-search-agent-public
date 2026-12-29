@@ -7,8 +7,9 @@ from typing import get_args
 from dotenv import load_dotenv
 from model_library.base import LLMConfig
 
-from .agent import DEFAULT_MAX_TIME_SECONDS, Domain, Parameters, build_input, get_agent
+from .agent import DEFAULT_MAX_TIME_SECONDS, Domain, Parameters, SearchProvider, build_input, get_agent
 from .dataset import Task, load_tasks
+from .search_providers import SerpApiEngine
 from .tools import TavilySearchDepth
 
 # A time limit is reported through the stop reason. Anything else that is not the
@@ -25,7 +26,11 @@ async def run_task(
         "id": task.id,
         "domain": domain,
         "model": parameters.model_name,
-        "tavily_search_depth": parameters.tavily_search_depth,
+        **(
+            {"search_provider": parameters.search_provider, "serpapi_engine": parameters.serpapi_engine}
+            if parameters.search_provider == "serpapi"
+            else {"tavily_search_depth": parameters.tavily_search_depth}
+        ),
         "status": _STOP_REASON_STATUS.get(result.stop_reason.value, "error"),
         "question": task.question,
         "answer": result.final_answer,
@@ -41,7 +46,9 @@ async def main() -> None:
     parser = argparse.ArgumentParser(description="Run the web search agent on a finance or legal dataset")
     parser.add_argument("--dataset", type=Path, required=True, help="Dataset JSON, e.g. data/finance.json")
     parser.add_argument("--model", required=True, help="model-library model name, e.g. openai/gpt-5.4-2026-03-05")
+    parser.add_argument("--search-provider", choices=get_args(SearchProvider.__value__), default="tavily")
     parser.add_argument("--tavily-search-depth", choices=get_args(TavilySearchDepth.__value__), default="advanced")
+    parser.add_argument("--serpapi-engine", choices=get_args(SerpApiEngine.__value__), default="search_index")
     parser.add_argument("--task-ids", nargs="+", help="Only run these task ids")
     parser.add_argument("--concurrency", type=int, default=1, help="Number of tasks to run at once")
     parser.add_argument("--max-time", type=int, default=DEFAULT_MAX_TIME_SECONDS, help="Seconds per task")
@@ -70,7 +77,9 @@ async def main() -> None:
         model_name=args.model,
         llm_config=LLMConfig(**llm_kwargs),
         max_time_seconds=args.max_time,
+        search_provider=args.search_provider,
         tavily_search_depth=args.tavily_search_depth,
+        serpapi_engine=args.serpapi_engine,
     )
 
     output_dir: Path = args.output_dir / dataset.dataset_name

@@ -1,14 +1,22 @@
+import json
 import logging
+import traceback
 import unittest
 from functools import partial
-from unittest.mock import patch
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from model_library.agent import Agent
 from tavily import AsyncTavilyClient
 
+from web_search_agent import run, search_providers
 from web_search_agent import tools as agent_tools
-from web_search_agent.search_providers import ProviderWebSearch, format_result
+from web_search_agent.search_providers import ProviderWebSearch, SerpApiWebSearch, format_result
+
+SENTINEL = "SENTINEL_SERP_KEY_99"
 
 
 class SearchProviderTests(unittest.IsolatedAsyncioTestCase):
@@ -16,6 +24,8 @@ class SearchProviderTests(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.response = {}
         self.status = 200
+        self.serpapi_content_type = "application/json"
+        self.serpapi_requests = []
         self.logger = logging.getLogger("test.search")
 
         async def search(request):
@@ -25,13 +35,19 @@ class SearchProviderTests(unittest.IsolatedAsyncioTestCase):
             response = {"search_id": "search_test", "session_id": "session_test", **self.response}
             return web.json_response(response, status=self.status)
 
+        async def serpapi_search(request):
+            self.serpapi_requests.append(dict(request.query))
+            return web.json_response(self.response, status=self.status, content_type=self.serpapi_content_type)
+
         application = web.Application()
         application.router.add_post("/v1/search", search)
         application.router.add_post("/search", search)
-        self.server = TestServer(application)
+        application.router.add_get("/search.json", serpapi_search)
+        self.server = TestServer(application, access_log=None)
         await self.server.start_server()
         self.addAsyncCleanup(self.server.close)
         self.base_url = str(self.server.make_url("/"))
+        self.enterContext(patch.object(search_providers, "_SERPAPI_URL", str(self.server.make_url("/search.json"))))
 
     async def execute_tavily(self, **options):
         with patch.dict("os.environ", {"TAVILY_API_KEY": "test-secret"}):
@@ -66,6 +82,171 @@ class SearchProviderTests(unittest.IsolatedAsyncioTestCase):
             await self.execute_tavily(search_depth="not-a-depth")
 
         self.assertEqual(self.requests, [])
+
+    def serpapi_tool(self, **options) -> SerpApiWebSearch:
+        with patch.dict("os.environ", {"SERPAPI_API_KEY": SENTINEL}):
+            return SerpApiWebSearch(**options)
+
+    async def test_search_index_requests_and_formats_organic_results(self):
+        self.response = {
+            "organic_results": [
+                {"title": "Filing", "link": "https://example.com/filing", "snippet": "Revenue: $42m"},
+                {"link": "https://example.com/report"},
+            ],
+            "related_searches": [{"link": "https://example.com/ignore"}],
+        }
+        result = await self.serpapi_tool().execute({"search_query": "revenue & expenses"}, {}, self.logger)
+
+        self.assertIsNone(result.error)
+        self.assertEqual(
+            result.output,
+            "### Filing\nhttps://example.com/filing\nRevenue: $42m\n\n### (no title)\nhttps://example.com/report\n",
+        )
+        self.assertEqual(
+            self.serpapi_requests,
+            [{"engine": "search_index", "q": "revenue & expenses", "num": "10", "api_key": SENTINEL}],
+        )
+
+    async def test_google_light_clamps_and_caps_results_even_if_upstream_returns_more(self):
+        self.response = {
+            "organic_results": [{"title": "No citation"}]
+            + [
+                {"title": f"Result {index}", "link": f"https://example.com/{index}", "snippet": "Excerpt"}
+                for index in range(1, 22)
+            ],
+        }
+        for requested, limit in ((0, 1), (2, 2), (25, 20)):
+            with self.subTest(requested=requested):
+                output = await self.serpapi_tool(engine="google_light", num_results=requested).search("annual revenue")
+                self.assertEqual(
+                    output.split("\n\n"),
+                    [f"### Result {index}\nhttps://example.com/{index}\nExcerpt" for index in range(1, limit + 1)],
+                )
+                self.assertEqual(
+                    self.serpapi_requests[-1],
+                    {"engine": "google_light", "q": "annual revenue", "num": str(limit), "api_key": SENTINEL},
+                )
+
+    async def test_google_preserves_results_for_corrected_spelling(self):
+        self.response = {
+            "search_metadata": {"status": "Success"},
+            "search_information": {"organic_results_state": "Empty showing fixed spelling results"},
+            "organic_results": [{"title": "Filing", "link": "https://example.com/filing", "snippet": "Excerpt"}],
+        }
+        result = await self.serpapi_tool(engine="google").execute({"search_query": "anual revenu"}, {}, self.logger)
+
+        self.assertIsNone(result.error)
+        self.assertEqual(result.output, "### Filing\nhttps://example.com/filing\nExcerpt")
+
+    async def test_successful_empty_responses_are_not_tool_errors(self):
+        for details in (
+            {"error": "Google hasn't returned any results for this query."},
+            {"search_information": {"organic_results_state": "Fully empty"}, "error": "No organic results."},
+            {"organic_results": []},
+        ):
+            with self.subTest(details=details):
+                self.response = {"search_metadata": {"status": "Success"}, **details}
+                result = await self.serpapi_tool().execute({"search_query": "unlikely query"}, {}, self.logger)
+                self.assertIsNone(result.error)
+                self.assertEqual(result.output, "No search results found.")
+
+    async def test_http_and_decode_failures_do_not_expose_credentials(self):
+        self.response = {"error": f"Rejected key {SENTINEL}"}
+        tool = self.serpapi_tool()
+        for status, content_type, message in (
+            (401, "application/json", "SerpApi returned HTTP 401"),
+            (200, "application/json", "SerpApi reported a search error"),
+            (200, "text/plain", "Could not read the SerpApi search response"),
+        ):
+            with self.subTest(status=status, content_type=content_type):
+                self.status = status
+                self.serpapi_content_type = content_type
+                with self.assertRaisesRegex(RuntimeError, message) as raised:
+                    await tool.search("annual revenue")
+                self.assertIsNone(raised.exception.__context__)
+                self.assertNotIn(SENTINEL, "".join(traceback.format_exception(raised.exception)))
+                with self.assertLogs(self.logger, level="WARNING") as logs:
+                    result = await tool.execute({"search_query": "annual revenue"}, {}, self.logger)
+                self.assertEqual(result.error, "serpapi search failed (RuntimeError).")
+                self.assertNotIn(SENTINEL, result.output + "\n".join(logs.output))
+
+    async def test_cli_selects_provider_and_engine_for_an_actual_search(self):
+        self.response = {
+            "results": [{"title": "Tavily", "url": "https://example.com/tavily", "content": "Tavily excerpt"}],
+            "organic_results": [
+                {"title": "SerpApi", "link": "https://example.com/serpapi", "snippet": "SerpApi excerpt"}
+            ],
+        }
+
+        async def run_search(agent, _, **kwargs):
+            tool = agent._tools["web_search"]
+            try:
+                result = await tool.execute({"search_query": "annual revenue"}, {}, self.logger)
+                self.assertIsNone(result.error)
+                return Mock(
+                    stop_reason=Mock(value="done_tool"), final_answer=result.output, model_dump=Mock(return_value={})
+                )
+            finally:
+                if isinstance(tool, agent_tools.TavilyWebSearch):
+                    await tool._client.close()
+
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict("os.environ", {"TAVILY_API_KEY": "test-secret", "SERPAPI_API_KEY": SENTINEL}),
+            patch("web_search_agent.agent.get_registry_model", return_value=Mock(model_name="test-model")),
+            patch.object(Agent, "run", run_search),
+            patch.object(agent_tools, "AsyncTavilyClient", partial(AsyncTavilyClient, api_base_url=self.base_url)),
+            patch.object(run, "load_dotenv"),
+        ):
+            root = Path(directory)
+            dataset = root / "dataset.json"
+            dataset.write_text(
+                json.dumps(
+                    {
+                        "dataset_name": "test",
+                        "domain": "finance",
+                        "tests": [
+                            {"id": "1", "question": "Annual revenue?"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            for options, engine in (
+                ([], None),
+                (["--search-provider", "serpapi"], "search_index"),
+                (["--search-provider", "serpapi", "--serpapi-engine", "google_light"], "google_light"),
+                (["--search-provider", "serpapi", "--serpapi-engine", "google"], "google"),
+            ):
+                with (
+                    self.subTest(options=options),
+                    patch(
+                        "sys.argv",
+                        [
+                            "web-search-agent",
+                            "--dataset",
+                            str(dataset),
+                            "--model",
+                            "test-model",
+                            "--output-dir",
+                            str(root),
+                            "--log-dir",
+                            str(root),
+                            *options,
+                        ],
+                    ),
+                ):
+                    await run.main()
+                    record = json.loads((root / "test" / "1.json").read_text(encoding="utf-8"))
+                    self.assertEqual(record["status"], "success")
+                    if engine is None:
+                        self.assertEqual(self.requests[-1][1]["search_depth"], "advanced")
+                        self.assertIn("https://example.com/tavily", record["answer"])
+                        self.assertEqual(record["tavily_search_depth"], "advanced")
+                    else:
+                        self.assertEqual(self.serpapi_requests[-1]["engine"], engine)
+                        self.assertIn("https://example.com/serpapi", record["answer"])
+                        self.assertEqual(record["serpapi_engine"], engine)
 
 
 class FakeWebSearch(ProviderWebSearch):

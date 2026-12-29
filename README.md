@@ -6,7 +6,7 @@ The agent behind the [Vals AI Web Search Index](https://www.vals.ai/benchmarks).
 
 The agent is built on [`model-library`](https://github.com/vals-ai/model-library)'s agent loop and has three tools:
 
-- `web_search`: Tavily web search.
+- `web_search`: Tavily or SerpApi web search.
 - `calculator`: evaluates arithmetic expressions.
 - `submit_final_result`: ends the run with the final answer.
 
@@ -14,7 +14,10 @@ It has no document fetching, EDGAR, CourtListener, or history compaction. When t
 
 ## Web search
 
-`web_search` uses [Tavily](https://tavily.com) (`TAVILY_API_KEY`). `--tavily-search-depth` picks `basic`, `advanced` (default), `fast`, or `ultra-fast`.
+`--search-provider` selects the backend for `web_search`:
+
+- `tavily` (default): uses [Tavily](https://tavily.com) (`TAVILY_API_KEY`). `--tavily-search-depth` picks `basic`, `advanced` (default), `fast`, or `ultra-fast`.
+- `serpapi`: uses [SerpApi](https://serpapi.com/) (`SERPAPI_API_KEY`). `--serpapi-engine` picks `search_index` (default), `google_light`, or `google`.
 
 To use a different search provider, subclass `ProviderWebSearch` in `web_search_agent/search_providers.py` and implement `search(query) -> str`. The base class reads `<PROVIDER>_API_KEY`, applies a 60-second timeout, and reports failures as tool errors without exposing the key. Then return your tool from `build_search_tool` in `web_search_agent/agent.py`.
 
@@ -26,6 +29,7 @@ cp .env.example .env   # add your model and search keys
 
 uv run web-search-agent --dataset data/finance.json --model openai/gpt-5.4-2026-03-05
 uv run web-search-agent --dataset data/legal.json --model openai/gpt-5.4-2026-03-05 --task-ids P-001
+uv run web-search-agent --dataset data/legal.json --model openai/gpt-5.4-2026-03-05 --task-ids P-001 --search-provider serpapi
 ```
 
 Answers go to `results/<dataset>/<task id>.json`, with a summary in `results/<dataset>/answers.json`. Agent logs go to `logs/`. Use `--concurrency` to run several tasks at once.
